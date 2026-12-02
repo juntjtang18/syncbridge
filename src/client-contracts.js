@@ -63,7 +63,7 @@ export function attachmentReader(manifests, readBytes) {
     get(id) {
       const manifest = byId.get(id)
       if (!manifest) throw new Error(`unknown attachment ${id}`)
-      return { ...manifest, read: () => readBytes(manifest) }
+      return { ...manifest, read: async () => (await readBytes(manifest)) ?? null }
     },
   }
 }

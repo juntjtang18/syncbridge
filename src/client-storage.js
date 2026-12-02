@@ -62,8 +62,10 @@ export function createClientStorage(fs, dataDir, randomId) {
       return fs.write(`${base}/pointer`, String(position))
     },
 
-    failures() {
-      return json(`${base}/failures.json`, [])
+    // Before 0.2.2 a missing attachment was given up as a failure; it is passed over now, so those
+    // old entries are left out.
+    async failures() {
+      return (await json(`${base}/failures.json`, [])).filter((failure) => !String(failure.error).endsWith(": attachment not found"))
     },
 
     async addFailure(failure) {

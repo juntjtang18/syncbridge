@@ -7,6 +7,7 @@ import { createLog, trace } from "./log.js"
 // every logged change after this install's pointer, in log order, moving the pointer as it goes.
 // A change that fails three times (refused by the server, or not applied here) goes on the failure
 // list and the sync moves on. A network failure ends the sync; the next one resumes where it stopped.
+// An attachment the server no longer has is passed over: its entry applies without it.
 export function createClient({ storage, transport, sha256, randomId, log, sendBatch = SYNC_LIMITS.sendBatch, receivePage = SYNC_LIMITS.receivePage, downloads = SYNC_LIMITS.downloads, partSize = SYNC_LIMITS.partSize, partsAtOnce = SYNC_LIMITS.partsAtOnce }) {
   const sink = createLog(log)
   const listeners = new Set()
@@ -80,11 +81,16 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
   }
 
   // An entry's attachments, each checked against its hash. A host's own change logs none: its
-  // stored copy is current.
+  // stored copy is current. A file the server no longer has (404) is bad data, not a fault: it is
+  // passed over with a warning, and the entry applies without it (its read() gives null).
   async function download(entry) {
     const files = new Map()
     for (const manifest of entry.package.attachments) {
-      const bytes = await transport.get(subject, entry.id, manifest.id)
+      const bytes = await transport.get(subject, entry.id, manifest.id).catch((error) => (error.status === 404 ? null : Promise.reject(error)))
+      if (!bytes) {
+        trace(sink, { side: "client", subject, step: "missing", id: entry.id, detail: { attachmentId: manifest.id } })
+        continue
+      }
       if (manifest.sha256 && (await sha256(bytes) !== manifest.sha256 || bytes.byteLength !== manifest.size)) throw new Error(`attachment ${manifest.id} arrived changed`)
       files.set(manifest.id, bytes)
     }

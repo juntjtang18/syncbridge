@@ -222,7 +222,7 @@ export function createServer({ storage, currentSubject, log, applyConcurrency = 
       return
     }
     const readAttachment = callbacks.get(subject)?.readAttachment
-    // readAttachment answers null for a file that is not there (404: a try for the receiver) and
+    // readAttachment answers null for a file that is not there (404: the receiver passes it over) and
     // throws on a failure to read (500: the receiver stops and comes back). The receiver checks the
     // bytes against the logged hash, so a stored copy that changed is a try there too.
     const found = manifest && readAttachment ? await readAttachment(manifest) : null

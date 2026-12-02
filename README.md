@@ -120,7 +120,7 @@ const client = createSyncClient({
 
 3. Call `init` once the user is known. `init` and `use` are the same call. It sets the current subject. `sync()` and `appendChanges` use that subject only. A subject this phone has never seen starts at pointer `0`. A known subject reuses its pointer.
 
-`applyChange` writes a downloaded entry into local business storage. `attachments.get(id).read()` returns the temp saved during `sync()`. Throw if that local write fails. The pointer stays where the save put it. After three throws the entry is on `failedEntries()` with `apply failed after 3 attempts: …`, and later entries still apply. A change this phone uploaded is not downloaded again: the pointer moves past it, and `applyChange` is not called for it.
+`applyChange` writes a downloaded entry into local business storage. `attachments.get(id).read()` returns the temp saved during `sync()`. Throw if that local write fails. The pointer stays where the save put it. After three throws the entry is on `failedEntries()` with `apply failed after 3 attempts: …`, and later entries still apply. An attachment the server no longer has (it answers 404) is bad data, not a fault: the client writes a `missing` log event, makes no further tries, and still calls `applyChange`, where that attachment's `read()` returns `null`. Your callback decides what the entry means without it. Failures recorded for a missing attachment before 0.2.2 are left out of `failedEntries()`. A change this phone uploaded is not downloaded again: the pointer moves past it, and `applyChange` is not called for it.
 
 `readAttachment` reads a local file when this phone sends it. `manifest.path` is the path passed to `appendChanges`.
 
