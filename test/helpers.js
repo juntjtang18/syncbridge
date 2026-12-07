@@ -63,7 +63,10 @@ export async function startClient(root, name, url, files, { wrap = (transport) =
     ...(partsAtOnce ? { partsAtOnce } : {}),
   })
   await client.init(subject, async (entry, attachments) => {
-    const bytes = await Promise.all(entry.package.attachments.map(async (manifest) => Buffer.from(await attachments.get(manifest.id).read()).toString()))
+    const bytes = await Promise.all(entry.package.attachments.map(async (manifest) => {
+      const read = await attachments.get(manifest.id).read()
+      return read ? Buffer.from(read).toString() : null
+    }))
     applied.push({ data: entry.package.data, own: Boolean(entry.own), bytes })
   }, { readAttachment: files.readAttachment })
   return { client, applied }

@@ -58,14 +58,14 @@ export function loggedPackage(value) {
 
 // attachments.get(id) for an apply. read() gives the attachment's bytes, already verified. On a client
 // `file` is where it was downloaded: the host may move that file instead of reading it into memory.
-// Both hold only until the apply returns.
+// Both hold only until the apply returns. One the server no longer has gives null, and no `file`.
 export function attachmentReader(manifests, readBytes, fileOf) {
   const byId = new Map(manifests.map((manifest) => [manifest.id, manifest]))
   return {
     get(id) {
       const manifest = byId.get(id)
       if (!manifest) throw new Error(`unknown attachment ${id}`)
-      return { ...manifest, ...(fileOf ? { file: fileOf(manifest) } : {}), read: () => readBytes(manifest) }
+      return { ...manifest, ...(fileOf ? { file: fileOf(manifest) } : {}), read: async () => (await readBytes(manifest)) ?? null }
     },
   }
 }

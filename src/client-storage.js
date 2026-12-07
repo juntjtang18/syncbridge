@@ -1,5 +1,5 @@
-// The code of a failure whose attachment the server no longer has.
-export const MISSING = "attachment_download_missing"
+// The code 0.2.1-1 gave a failure whose attachment the server no longer had.
+const MISSING = "attachment_download_missing"
 
 // The client's files, for one subject, over a small file adapter `fs`:
 //   read(path) → bytes | null · write(path, text | bytes) (atomic) · list(dir) → names · remove(path)
@@ -81,21 +81,16 @@ export function createClientStorage(fs, dataDir, randomId) {
       await fs.write(`${base}/pointer`, "0")
     },
 
-    failures() {
-      return json(`${base}/failures.json`, [])
+    // Before 0.2.2 a missing attachment was given up as a failure; it is passed over now, so those
+    // old entries are left out (0.2.1-1 marked them with a code).
+    async failures() {
+      return (await json(`${base}/failures.json`, [])).filter((failure) => failure.code !== MISSING && !String(failure.error).endsWith(": attachment not found"))
     },
 
     // Replaces an earlier failure of the same change.
     async addFailure(failure) {
       const others = (await json(`${base}/failures.json`, [])).filter((item) => item.id !== failure.id)
       await fs.write(`${base}/failures.json`, JSON.stringify([...others, failure]))
-    },
-
-    // Marks missing-attachment failures resolved; other failures are left as they are.
-    async resolveFailures(ids) {
-      const failures = (await json(`${base}/failures.json`, [])).map((failure) => (
-        ids.includes(failure.id) && failure.code === MISSING ? { ...failure, resolvedAt: new Date().toISOString() } : failure))
-      await fs.write(`${base}/failures.json`, JSON.stringify(failures))
     },
 
     // A new download's file; nothing is written yet.

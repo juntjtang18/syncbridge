@@ -1,6 +1,6 @@
 {
   "name": "syncbridge",
-  "version": "0.2.1-1",
+  "version": "0.2.3",
   "type": "module",
   "exports": {
     "./node": "./src/node.js",

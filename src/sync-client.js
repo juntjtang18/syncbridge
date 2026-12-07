@@ -1,5 +1,4 @@
 import { ATTEMPTS, attachmentReader, messageOf, preparePackage, requireFunction, requireSubject, tryThrice } from "./client-contracts.js"
-import { MISSING } from "./client-storage.js"
 import { SYNC_LIMITS } from "./limits.js"
 import { createLog, trace } from "./log.js"
 
@@ -8,6 +7,7 @@ import { createLog, trace } from "./log.js"
 // every logged change after this install's pointer, in log order, moving the pointer as it goes.
 // A change that fails three times (refused by the server, or not applied here) goes on the failure
 // list and the sync moves on. A network failure ends the sync; the next one resumes where it stopped.
+// An attachment the server no longer has is passed over: its entry applies without it.
 export function createClient({ storage, transport, sha256, randomId, log, sendBatch = SYNC_LIMITS.sendBatch, receivePage = SYNC_LIMITS.receivePage, downloads = SYNC_LIMITS.downloads, partSize = SYNC_LIMITS.partSize, partsAtOnce = SYNC_LIMITS.partsAtOnce }) {
   const sink = createLog(log)
   const listeners = new Set()
@@ -16,8 +16,6 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
   let applyChange = null
   let readAttachment = null
   let tail = Promise.resolve()
-  // Changes on the failure list for a missing attachment: one that applies after all is resolved.
-  let missing = new Set()
 
   function report(next) {
     progress = { ...progress, ...next }
@@ -83,14 +81,21 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
   }
 
   // Downloads an entry's attachments to files (id → path), each checked against its hash. A host's
-  // own change logs none: its stored copy is current. `stopped()` ends a download no longer wanted.
+  // own change logs none: its stored copy is current. A file the server no longer has (404) is bad
+  // data, not a fault: it is passed over with a warning, and the entry applies without it (its read()
+  // gives null). `stopped()` ends a download no longer wanted.
   async function download(entry, stopped) {
     const files = new Map()
     try {
       for (const manifest of entry.package.attachments) {
         const path = storage.downloadPath()
         files.set(manifest.id, path)
-        await fetchFile(entry, manifest, path, stopped)
+        if (!await fetchFile(entry, manifest, path, stopped)) {
+          await discard(new Map([[manifest.id, path]]))
+          files.delete(manifest.id)
+          trace(sink, { side: "client", subject, step: "missing", id: entry.id, detail: { attachmentId: manifest.id } })
+          continue
+        }
         if (manifest.sha256 && (await storage.fileSize(path) !== manifest.size || await storage.fileHash(path) !== manifest.sha256)) throw new Error(`attachment ${manifest.id} arrived changed`)
       }
       if (stopped()) throw new Error("sync stopped")
@@ -101,6 +106,7 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
     }
   }
 
+  // Writes one attachment to `path`; false when the server no longer has it.
   async function fetchFile(entry, manifest, path, stopped) {
     const file = await storage.createFile(path)
     try {
@@ -108,8 +114,9 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
         if (stopped()) throw new Error("sync stopped")
         return file.write(bytes)
       })
+      return true
     } catch (error) {
-      if (error?.status === 404) throw Object.assign(new Error(messageOf(error)), { code: MISSING, attachmentId: manifest.id })
+      if (error?.status === 404) return false
       throw error
     } finally {
       await file.close()
@@ -124,6 +131,7 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
   // Applies one entry, then removes its downloaded files, applied or not: another try downloads afresh.
   async function apply(entry, files) {
     const read = async (manifest) => {
+      if (!files.has(manifest.id)) return null
       const bytes = await storage.readFile(files.get(manifest.id))
       if (!bytes) throw new Error(`attachment ${manifest.id} is no longer in its downloaded file`)
       return bytes
@@ -152,9 +160,8 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
     fetched.done()
     if (failure) {
       trace(sink, { side: "client", subject, step: "apply-failed", id: entry.id, error: messageOf(failure) })
-      await storage.addFailure({ id: entry.id, position: entry.position, error: `apply failed after ${ATTEMPTS} attempts: ${messageOf(failure)}`, data: identityOf(entry), object: entry.package.data?.object, code: failure.code, attachmentId: failure.attachmentId, failedAt: new Date().toISOString() })
+      await storage.addFailure({ id: entry.id, position: entry.position, error: `apply failed after ${ATTEMPTS} attempts: ${messageOf(failure)}`, data: identityOf(entry), object: entry.package.data?.object, code: failure.code, failedAt: new Date().toISOString() })
     } else {
-      if (missing.delete(entry.id)) await storage.resolveFailures([entry.id])
       trace(sink, { side: "client", subject, step: "applied", id: entry.id, detail: { position: entry.position } })
     }
     await storage.setPointer(entry.position)
@@ -184,7 +191,6 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
       return serial(async () => {
         ready()
         await storage.clearDownloads()
-        missing = new Set((await storage.failures()).filter((failure) => failure.code === MISSING && !failure.resolvedAt).map((failure) => failure.id))
         const clientId = await storage.clientId()
         report({ sent: 0, uploaded: 0, toSend: await storage.queued(), received: 0, toReceive: 0 })
         for (;;) {
@@ -207,12 +213,7 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
 
     async failedEntries() {
       ready()
-      return (await storage.failures()).filter((failure) => !failure.resolvedAt)
-    },
-
-    /** Marks missing-attachment failures resolved, by change id: failedEntries() leaves them out. */
-    resolveFailures(ids) {
-      return serial(async () => { ready(); await storage.resolveFailures(ids) })
+      return storage.failures()
     },
 
     /**

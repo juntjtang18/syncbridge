@@ -1,4 +1,4 @@
-import { readFile, readdir } from "node:fs/promises"
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises"
 import http from "node:http"
 import path from "node:path"
 import Database from "better-sqlite3"
@@ -309,7 +309,7 @@ test("the transport marks a 5xx answer offline and a 404 not, and keeps a busy s
   await assert.rejects(createFetchTransport({ url: "http://x/sync", fetch: answer(404) }).post({}), (error) => error.offline === false && error.status === 404)
 })
 
-test("an attachment missing from the host is a try, and after three the change is on the failure list", async (t) => {
+test("an attachment missing from the host is passed over: asked for once, the entry applies without it, no failure", async (t) => {
   const root = await tempDir(t)
   const files = hostFiles({ "a.jpg": "photo-a" })
   const { server, url, host } = await startServer(t, root)
@@ -318,9 +318,26 @@ test("an attachment missing from the host is a try, and after three the change i
   await a.client.sync()
   await server.whenIdle()
   host.files.delete("server/one.jpg")
-  const b = await startClient(root, "b", url, files)
+  let gets = 0
+  const counted = (real) => ({ ...real, get: (...args) => { gets += 1; return real.get(...args) } })
+  const b = await startClient(root, "b", url, files, { wrap: counted })
   await b.client.sync()
-  assert.match((await b.client.failedEntries())[0].error, /apply failed after 3 attempts: attachment not found/)
+  assert.equal(gets, 1)
+  assert.deepEqual(b.applied, [{ data: "one", own: false, bytes: [null] }])
+  assert.deepEqual(await b.client.failedEntries(), [])
+})
+
+test("failures given up for a missing attachment before 0.2.2 are left out of the list", async (t) => {
+  const root = await tempDir(t)
+  const { url } = await startServer(t, root)
+  const b = await startClient(root, "b", url, hostFiles({}))
+  const old = [
+    { id: "x", position: 1, error: "apply failed after 3 attempts: attachment not found", failedAt: "2026-12-01T00:00:00.000Z" },
+    { id: "y", position: 2, error: "apply failed after 3 attempts: disk full", failedAt: "2026-12-01T00:00:00.000Z" },
+  ]
+  await mkdir(path.join(root, "b", encodeURIComponent(subject)), { recursive: true })
+  await writeFile(path.join(root, "b", encodeURIComponent(subject), "failures.json"), JSON.stringify(old))
+  assert.deepEqual((await b.client.failedEntries()).map((failure) => failure.id), ["y"])
 })
 
 test("a stored copy that changed on the host is a try for the receiver, and after three the change is on its failure list", async (t) => {

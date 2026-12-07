@@ -48,9 +48,8 @@ log, in the same order. Applications apply each change; the last one logged wins
     or busy), or a sign-in that ended (401), is not a try: `sync()` throws and the next sync resumes where it stopped. A busy server's
     503 carries `Retry-After`; the thrown error has it as `retryAfter` (seconds), so the app can wait
     that long before its next sync.
-    An entry whose attachment the server no longer has (404) fails with the code
-    `attachment_download_missing`; `resolveFailures(ids)`, or a later apply of it, takes it off the
-    list. `resetPointer()` makes the next sync replay the log from its start.
+    An attachment the server no longer has (404) is not a failure: it is passed over with a `missing`
+    log event and the entry applies without it. `resetPointer()` makes the next sync replay the log from its start.
 11. `onProgress` reports `{ sent, uploaded, toSend, received, toReceive }`.
 
 ## 3. Server
