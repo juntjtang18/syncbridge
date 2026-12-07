@@ -56,28 +56,31 @@ export function loggedPackage(value) {
   return { data: value.data, attachments: value.attachments }
 }
 
-// attachments.get(id).read() for an apply, over bytes already read and verified.
-export function attachmentReader(manifests, readBytes) {
+// attachments.get(id) for an apply. read() gives the attachment's bytes, already verified. On a client
+// `file` is where it was downloaded: the host may move that file instead of reading it into memory.
+// Both hold only until the apply returns. One the server no longer has gives null, and no `file`.
+export function attachmentReader(manifests, readBytes, fileOf) {
   const byId = new Map(manifests.map((manifest) => [manifest.id, manifest]))
   return {
     get(id) {
       const manifest = byId.get(id)
       if (!manifest) throw new Error(`unknown attachment ${id}`)
-      return { ...manifest, read: async () => (await readBytes(manifest)) ?? null }
+      return { ...manifest, ...(fileOf ? { file: fileOf(manifest) } : {}), read: async () => (await readBytes(manifest)) ?? null }
     },
   }
 }
 
 // Runs `work` up to ATTEMPTS times back to back. Resolves to null on success, or to the last error.
-// A network failure is not a try: it ends the sync, which resumes here next time.
-export async function tryThrice(work) {
+// An error that `ends` it is not a try and is thrown: by default a network failure, which ends the
+// sync, to resume here next time.
+export async function tryThrice(work, ends = (error) => error?.offline) {
   let failure = null
   for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
     try {
       await work()
       return null
     } catch (error) {
-      if (error?.offline) throw error
+      if (ends(error)) throw error
       failure = error
     }
   }

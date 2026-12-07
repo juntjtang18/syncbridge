@@ -9,7 +9,7 @@ import { createClient } from "./sync-client.js"
 
 export function createSyncClient({ dataDir, url, headers, log }) {
   return createClient({
-    storage: createClientStorage(createExpoFs(randomId), requireDataDir(dataDir), randomId),
+    storage: createClientStorage(createExpoFs(randomId, sha256), requireDataDir(dataDir), randomId),
     transport: createFetchTransport({ url: requireUrl(url), headers, fetch }),
     sha256,
     randomId,
