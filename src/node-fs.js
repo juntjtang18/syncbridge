@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto"
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { createReadStream } from "node:fs"
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
+import { hashOf } from "./hash-stream.js"
 
 // The client's file adapter on Node (see client-storage.js).
 export const nodeFs = {
@@ -18,6 +20,20 @@ export const nodeFs = {
     const temporary = `${file}.${randomUUID()}.tmp`
     await writeFile(temporary, contents)
     await rename(temporary, file)
+  },
+
+  async create(file) {
+    await mkdir(path.dirname(file), { recursive: true })
+    const handle = await open(file, "w")
+    return { write: (bytes) => handle.appendFile(bytes), close: () => handle.close() }
+  },
+
+  async size(file) {
+    return (await stat(file)).size
+  },
+
+  async hash(file) {
+    return (await hashOf(createReadStream(file))).hash
   },
 
   async list(directory) {

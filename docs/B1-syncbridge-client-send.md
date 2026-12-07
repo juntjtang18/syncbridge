@@ -23,7 +23,7 @@ A send pass:
 4. If the server named a refused change, add one to its `attempts` and clear its uploads, so the next
    pass uploads its bytes afresh; at 3 attempts it moves to `failures.json` and its file is deleted.
 5. Once the queue is empty, post with `page: 200` and apply each returned page, moving the pointer
-   after each entry; attachments download four at a time ahead of the applies.
+   after each entry; attachments download to files, for up to four entries ahead of the applies.
 
 A stop at any point loses nothing: the files still queued are sent by the next `sync()`, without
 re-uploading attachments that already have an `upload`.

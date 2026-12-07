@@ -53,10 +53,23 @@ export function createFetchTransport({ url, headers, fetch: fetchImpl }) {
       return response.json()
     },
 
-    // One attachment of one logged change.
-    async get(subject, entry, attachment) {
+    // One attachment of one logged change, handed to `write` a chunk at a time as it arrives: a whole
+    // file in memory is more than a phone may hold. A connection lost part way is `offline`.
+    async get(subject, entry, attachment, write) {
       const response = await call(withQuery(url, { subject, entry, attachment }), { method: "GET", headers: {} })
-      return new Uint8Array(await response.arrayBuffer())
+      const reader = response.body?.getReader()
+      if (!reader) return
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+            .catch((error) => { throw Object.assign(error instanceof Error ? error : new Error(String(error)), { offline: true }) })
+          if (done) return
+          await write(value)
+        }
+      } catch (error) {
+        reader.cancel().catch(() => {})
+        throw error
+      }
     },
   }
 }

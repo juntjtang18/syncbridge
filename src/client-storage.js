@@ -1,9 +1,15 @@
+// The code of a failure whose attachment the server no longer has.
+export const MISSING = "attachment_download_missing"
+
 // The client's files, for one subject, over a small file adapter `fs`:
 //   read(path) → bytes | null · write(path, text | bytes) (atomic) · list(dir) → names · remove(path)
+//   create(path) → { write(bytes), close() } · size(path) · hash(path) → sha256, in hex
 //
 //   <dataDir>/client-id                       this install's id
 //   <dataDir>/<subject>/outbox/<seq>-<id>.json one queued change each, oldest first by name
+//   <dataDir>/<subject>/client-id             its own id, for a subject whose pointer was reset
 //   <dataDir>/<subject>/pointer               the last log position applied here
+//   <dataDir>/<subject>/downloads/<id>        an attachment downloaded and not yet applied
 //   <dataDir>/<subject>/failures.json         changes given up after three tries
 export function createClientStorage(fs, dataDir, randomId) {
   const root = dataDir.replace(/\/+$/, "")
@@ -24,6 +30,8 @@ export function createClientStorage(fs, dataDir, randomId) {
     },
 
     async clientId() {
+      const own = await text(`${base}/client-id`)
+      if (own) return own.trim()
       const saved = await text(`${root}/client-id`)
       if (saved) return saved.trim()
       const id = randomId()
@@ -62,12 +70,48 @@ export function createClientStorage(fs, dataDir, randomId) {
       return fs.write(`${base}/pointer`, String(position))
     },
 
+    // Back to the log's start. The new id comes first, so the server sends this install its own old
+    // attachments too; a stop between the writes only replays more. The outbox stays.
+    async resetPointer({ preserveFailures = false } = {}) {
+      await fs.write(`${base}/client-id`, randomId())
+      if (!preserveFailures) {
+        const failures = await json(`${base}/failures.json`, [])
+        await fs.write(`${base}/failures.json`, JSON.stringify(failures.filter((failure) => failure.position == null)))
+      }
+      await fs.write(`${base}/pointer`, "0")
+    },
+
     failures() {
       return json(`${base}/failures.json`, [])
     },
 
+    // Replaces an earlier failure of the same change.
     async addFailure(failure) {
-      await fs.write(`${base}/failures.json`, JSON.stringify([...await json(`${base}/failures.json`, []), failure]))
+      const others = (await json(`${base}/failures.json`, [])).filter((item) => item.id !== failure.id)
+      await fs.write(`${base}/failures.json`, JSON.stringify([...others, failure]))
+    },
+
+    // Marks missing-attachment failures resolved; other failures are left as they are.
+    async resolveFailures(ids) {
+      const failures = (await json(`${base}/failures.json`, [])).map((failure) => (
+        ids.includes(failure.id) && failure.code === MISSING ? { ...failure, resolvedAt: new Date().toISOString() } : failure))
+      await fs.write(`${base}/failures.json`, JSON.stringify(failures))
+    },
+
+    // A new download's file; nothing is written yet.
+    downloadPath() {
+      return `${base}/downloads/${randomId()}`
+    },
+
+    createFile: (path) => fs.create(path),
+    readFile: (path) => fs.read(path),
+    fileSize: (path) => fs.size(path),
+    fileHash: (path) => fs.hash(path),
+    removeFile: (path) => fs.remove(path),
+
+    // Removes what a sync that was cut off left behind.
+    async clearDownloads() {
+      for (const name of await fs.list(`${base}/downloads`)) await fs.remove(`${base}/downloads/${name}`)
     },
   }
 }

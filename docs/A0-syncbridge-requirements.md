@@ -36,17 +36,21 @@ log, in the same order. Applications apply each change; the last one logged wins
    - `POST` the batch with the pointer; delete the accepted changes from the outbox;
    - while changes are left to send, ask for no entries (`page: 0`): send first, then receive;
    - apply each returned entry in order, then set the pointer to its position. Attachments are
-     downloaded a few at a time (`downloads`, 4) ahead of the applies.
-9. Applying an entry: download each attachment (`GET`), check its hash and size, call
-   `applyChange(entry, attachments)`. `entry.own` is true for this client's own changes, which come
+     downloaded ahead of the applies, for at most `downloads` (4) entries not yet applied.
+9. Applying an entry: download each attachment (`GET`) to a file under `downloads/`, a chunk at a time
+   so it is never whole in memory, check its hash and size, call `applyChange(entry, attachments)`,
+   and remove the file. The apply may move the file (`attachments.get(id).file`) or read it (`read()`). `entry.own` is true for this client's own changes, which come
    back in log order without attachments.
 10. One rule for failures: an item is tried up to 3 times back to back. A change the server refuses
     is resent (its attachments uploaded afresh) up to 3 times; an entry that does not download intact
     or apply is retried 3 times. After the third failure it goes on `failures.json` and the sync moves
     on (for an entry, the pointer still moves past it). A network failure, or a 5xx answer (the server restarting
-    or busy), is not a try: `sync()` throws and the next sync resumes where it stopped. A busy server's
+    or busy), or a sign-in that ended (401), is not a try: `sync()` throws and the next sync resumes where it stopped. A busy server's
     503 carries `Retry-After`; the thrown error has it as `retryAfter` (seconds), so the app can wait
     that long before its next sync.
+    An entry whose attachment the server no longer has (404) fails with the code
+    `attachment_download_missing`; `resolveFailures(ids)`, or a later apply of it, takes it off the
+    list. `resetPointer()` makes the next sync replay the log from its start.
 11. `onProgress` reports `{ sent, uploaded, toSend, received, toReceive }`.
 
 ## 3. Server

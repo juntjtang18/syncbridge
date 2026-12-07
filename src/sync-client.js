@@ -1,4 +1,5 @@
 import { ATTEMPTS, attachmentReader, messageOf, preparePackage, requireFunction, requireSubject, tryThrice } from "./client-contracts.js"
+import { MISSING } from "./client-storage.js"
 import { SYNC_LIMITS } from "./limits.js"
 import { createLog, trace } from "./log.js"
 
@@ -15,6 +16,8 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
   let applyChange = null
   let readAttachment = null
   let tail = Promise.resolve()
+  // Changes on the failure list for a missing attachment: one that applies after all is resolved.
+  let missing = new Set()
 
   function report(next) {
     progress = { ...progress, ...next }
@@ -79,35 +82,83 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
     await storage.remove(name)
   }
 
-  // An entry's attachments, each checked against its hash. A host's own change logs none: its
-  // stored copy is current.
-  async function download(entry) {
+  // Downloads an entry's attachments to files (id → path), each checked against its hash. A host's
+  // own change logs none: its stored copy is current. `stopped()` ends a download no longer wanted.
+  async function download(entry, stopped) {
     const files = new Map()
-    for (const manifest of entry.package.attachments) {
-      const bytes = await transport.get(subject, entry.id, manifest.id)
-      if (manifest.sha256 && (await sha256(bytes) !== manifest.sha256 || bytes.byteLength !== manifest.size)) throw new Error(`attachment ${manifest.id} arrived changed`)
-      files.set(manifest.id, bytes)
+    try {
+      for (const manifest of entry.package.attachments) {
+        const path = storage.downloadPath()
+        files.set(manifest.id, path)
+        await fetchFile(entry, manifest, path, stopped)
+        if (manifest.sha256 && (await storage.fileSize(path) !== manifest.size || await storage.fileHash(path) !== manifest.sha256)) throw new Error(`attachment ${manifest.id} arrived changed`)
+      }
+      if (stopped()) throw new Error("sync stopped")
+      return files
+    } catch (error) {
+      await discard(files)
+      throw error
     }
-    return files
   }
 
-  // Applies each entry in order and moves the pointer past it. Downloads run ahead, a few at once.
-  async function receive(entries) {
-    const fetched = ahead(entries, downloads, (entry) => download(entry))
-    for (const [index, entry] of entries.entries()) {
-      const failure = await tryThrice(async () => {
-        const files = await fetched[index].retry()
-        await applyChange(entry, attachmentReader(entry.package.attachments, (manifest) => files.get(manifest.id)))
+  async function fetchFile(entry, manifest, path, stopped) {
+    const file = await storage.createFile(path)
+    try {
+      await transport.get(subject, entry.id, manifest.id, (bytes) => {
+        if (stopped()) throw new Error("sync stopped")
+        return file.write(bytes)
       })
-      if (failure) {
-        trace(sink, { side: "client", subject, step: "apply-failed", id: entry.id, error: messageOf(failure) })
-        await storage.addFailure({ id: entry.id, position: entry.position, error: `apply failed after ${ATTEMPTS} attempts: ${messageOf(failure)}`, failedAt: new Date().toISOString() })
-      } else {
-        trace(sink, { side: "client", subject, step: "applied", id: entry.id, detail: { position: entry.position } })
-      }
-      await storage.setPointer(entry.position)
-      report({ received: progress.received + 1 })
+    } catch (error) {
+      if (error?.status === 404) throw Object.assign(new Error(messageOf(error)), { code: MISSING, attachmentId: manifest.id })
+      throw error
+    } finally {
+      await file.close()
     }
+  }
+
+  // Removes downloaded files; one the host moved is already gone. One left goes with the next sync.
+  async function discard(files) {
+    for (const path of files.values()) await Promise.resolve(storage.removeFile(path)).catch(() => {})
+  }
+
+  // Applies one entry, then removes its downloaded files, applied or not: another try downloads afresh.
+  async function apply(entry, files) {
+    const read = async (manifest) => {
+      const bytes = await storage.readFile(files.get(manifest.id))
+      if (!bytes) throw new Error(`attachment ${manifest.id} is no longer in its downloaded file`)
+      return bytes
+    }
+    try {
+      await applyChange(entry, attachmentReader(entry.package.attachments, read, (manifest) => files.get(manifest.id)))
+    } finally {
+      await discard(files)
+    }
+  }
+
+  // Applies each entry in order and moves the pointer past it. Downloads run ahead: at most
+  // `downloads` entries are downloading or waiting to be applied, so their files stay few. A sign-in
+  // that ended (401) stops the sync like a network failure: no change is given up for it.
+  async function receive(entries) {
+    const fetched = ahead(entries, downloads, download)
+    try {
+      for (const [index, entry] of entries.entries()) await receiveOne(entry, fetched.items[index])
+    } finally {
+      fetched.stop()
+    }
+  }
+
+  async function receiveOne(entry, fetched) {
+    const failure = await tryThrice(async () => apply(entry, await fetched.retry()), (error) => error?.offline || error?.status === 401)
+    fetched.done()
+    if (failure) {
+      trace(sink, { side: "client", subject, step: "apply-failed", id: entry.id, error: messageOf(failure) })
+      await storage.addFailure({ id: entry.id, position: entry.position, error: `apply failed after ${ATTEMPTS} attempts: ${messageOf(failure)}`, data: identityOf(entry), object: entry.package.data?.object, code: failure.code, attachmentId: failure.attachmentId, failedAt: new Date().toISOString() })
+    } else {
+      if (missing.delete(entry.id)) await storage.resolveFailures([entry.id])
+      trace(sink, { side: "client", subject, step: "applied", id: entry.id, detail: { position: entry.position } })
+    }
+    await storage.setPointer(entry.position)
+    report({ received: progress.received + 1 })
   }
 
   return {
@@ -132,6 +183,8 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
     sync() {
       return serial(async () => {
         ready()
+        await storage.clearDownloads()
+        missing = new Set((await storage.failures()).filter((failure) => failure.code === MISSING && !failure.resolvedAt).map((failure) => failure.id))
         const clientId = await storage.clientId()
         report({ sent: 0, uploaded: 0, toSend: await storage.queued(), received: 0, toReceive: 0 })
         for (;;) {
@@ -152,9 +205,23 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
       })
     },
 
-    failedEntries() {
+    async failedEntries() {
       ready()
-      return storage.failures()
+      return (await storage.failures()).filter((failure) => !failure.resolvedAt)
+    },
+
+    /** Marks missing-attachment failures resolved, by change id: failedEntries() leaves them out. */
+    resolveFailures(ids) {
+      return serial(async () => { ready(); await storage.resolveFailures(ids) })
+    },
+
+    /**
+     * The next sync() replays this subject's log from its start, with this install's own attachments.
+     * Queued changes stay, and so do the app's files. Receive failures are cleared, to be tried again,
+     * unless `preserveFailures`.
+     */
+    resetPointer(options) {
+      return serial(async () => { ready(); await storage.resetPointer(options) })
     },
 
     /** Calls `listener({ sent, uploaded, toSend, received, toReceive })` as a sync() moves. */
@@ -178,31 +245,43 @@ async function inTurn(items, limit, work) {
   if (failure) throw failure.reason
 }
 
-// Starts work(item) for each item, at most `limit` at a time, in order. Each result is
-// { retry() }: the first call returns the started work's outcome, a later call runs it again
-// (so a failed download is tried afresh by the caller's retries).
-function ahead(items, limit, work) {
+// What a change is about, for its failure record.
+function identityOf(entry) {
+  const keys = ["object", "id", "projectId", "inspectionId", "locationId", "groupId", "file"]
+  return Object.fromEntries(keys.filter((key) => typeof entry.package.data?.[key] === "string").map((key) => [key, entry.package.data[key]]))
+}
+
+// Starts work(item, stopped) for each item in order, at most `limit` started and not yet done().
+// Each of `items` is { retry(), done() }: the first retry() returns the started work's outcome, a
+// later one runs it again (so a failed download is tried afresh by the caller's retries). stop()
+// starts no more, and stopped() is true from then on.
+function ahead(entries, limit, work) {
   let active = 0
+  let stopped = false
   const waiting = []
+  const run = (entry) => work(entry, () => stopped)
   const start = () => {
-    while (active < limit && waiting.length) {
-      const next = waiting.shift()
+    while (!stopped && active < limit && waiting.length) {
       active += 1
-      next().finally(() => { active -= 1; start() })
+      waiting.shift()()
     }
   }
-  return items.map((item) => {
-    let first = new Promise((resolve, reject) => waiting.push(() => work(item).then(resolve, reject)))
+  const items = entries.map((entry) => {
+    let first = new Promise((resolve, reject) => waiting.push(() => run(entry).then(resolve, reject)))
     first.catch(() => {})
-    start()
     return {
       retry() {
-        if (!first) return work(item)
+        if (!first) return run(entry)
         const result = first
         first = null
         return result
       },
+      done() {
+        active -= 1
+        start()
+      },
     }
   })
+  start()
+  return { items, stop() { stopped = true } }
 }
-
