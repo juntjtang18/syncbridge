@@ -51,6 +51,18 @@ log, in the same order. Applications apply each change; the last one logged wins
     An attachment the server no longer has (404) is not a failure: it is passed over with a `missing`
     log event and the entry applies without it. `resetPointer()` makes the next sync replay the log from its start.
 11. `onProgress` reports `{ sent, uploaded, toSend, received, toReceive }`.
+11a. **Room (0.3.0).** Before attachments move, the side that will keep them is asked whether it has
+    room. Either app passes `room(bytes) → true | { reason, … }` to `init` (none: always room).
+    - **Sending:** before uploading a batch whose changes carry attachments, the client adds up their
+      sizes (the size it knows, or the bytes read to measure them) and asks the server
+      (`GET ?subject=&room=`). No room: nothing is uploaded or posted.
+    - **Receiving:** before applying a page, the client asks its own `room` for the running total of
+      the entries' attachment sizes, applies the entries that fit, in order, and stops at the first
+      that does not; the pointer stays after the last one applied. A host change's attachment
+      declares no size and counts as 0.
+    - Either way `sync()` returns `{ status: "waiting", side: "server" | "client", reason, … }` with
+      the host's fields. It is not a failure: no try is counted, nothing goes on `failures.json`, and
+      the next `sync()` carries on from the same queue and pointer.
 
 ## 3. Server
 
@@ -73,6 +85,11 @@ log, in the same order. Applications apply each change; the last one logged wins
       size, or malformed) is named in `refused: { id, error }` and the rest wait for the next post.
       `entries` are at most `page` (200) entries after `pointer`, read with SQL `LIMIT`.
       A subject that is not the signed-in one (`currentSubject(req)`) is HTTP 409.
+    - `GET ?subject=&room=<bytes>` → `{ room: true }` or `{ room: false, reason, … }` from the host's
+      `room(bytes + the attachment bytes of the subject's changes taken but not yet applied)`.
+    - A `POST` whose new changes bring attachments is checked the same way before any is taken (a
+      client that did not ask, or asked before another device filled the room): no room is HTTP
+      409 `{ code: "no_room", error, reason, … }`, and the client returns *waiting* as above.
     - `GET ?subject=&entry=&attachment=` → one attachment of one logged change: its upload while the
       change waits to be applied, then the host's stored copy through `readAttachment`, which returns
       `null` for a file that is not there (HTTP 404) and throws on a failure to read it (HTTP 500).

@@ -376,3 +376,96 @@ test("a server at capacity answers busy at once; the sync keeps its change and i
   await server.whenIdle()
   assert.deepEqual(applied, ["one"])
 })
+
+// Room (0.3.0): before attachments move, the receiver is asked whether it can keep them. No room ends
+// the sync as waiting: nothing is given up, no try is counted, and the next sync carries on.
+const storageFull = (limit) => (bytes) => bytes <= limit.value || { reason: "storage_full", used: 0, limit: limit.value }
+
+test("a server without room takes nothing: the batch waits on the phone, no try counted, and goes once there is room", async (t) => {
+  const root = await tempDir(t)
+  const limit = { value: 5 }
+  const files = hostFiles({ "a.jpg": "photo-a" })
+  const { server, url, applied } = await startServer(t, root, { room: storageFull(limit) })
+  const a = await startClient(root, "a", url, files)
+  await a.client.appendChanges(photo("one", "a.jpg"))
+  await a.client.appendChanges({ data: "note" })
+  assert.deepEqual(await a.client.sync(), { status: "waiting", side: "server", reason: "storage_full", used: 0, limit: 5 })
+  assert.deepEqual(await uploadsLeft(root), [], "nothing is uploaded to a server without room")
+  assert.deepEqual(await a.client.failedEntries(), [])
+  await server.whenIdle()
+  assert.deepEqual(applied, [])
+  limit.value = 100
+  assert.deepEqual(await a.client.sync(), { status: "succeed" })
+  await server.whenIdle()
+  assert.deepEqual(applied, ["one", "note"])
+})
+
+test("the server counts what it has taken but not yet written", async (t) => {
+  const root = await tempDir(t)
+  const asked = []
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const files = hostFiles({ "a.jpg": "photo-a", "b.jpg": "photo-b" })
+  const { server, url } = await startServer(t, root, {
+    room: (bytes) => { asked.push(bytes); return bytes <= 10 || { reason: "storage_full" } },
+    apply: async () => { await gate },
+  })
+  const a = await startClient(root, "a", url, files)
+  await a.client.appendChanges(photo("one", "a.jpg"))
+  assert.deepEqual(await a.client.sync(), { status: "succeed" })
+  await a.client.appendChanges(photo("two", "b.jpg"))
+  assert.deepEqual(await a.client.sync(), { status: "waiting", side: "server", reason: "storage_full" })
+  assert.deepEqual(asked, [7, 7, 14], "the ask and the post for one, then the ask for two with one still unwritten")
+  release()
+  await server.whenIdle()
+})
+
+test("a post the server has no room for is answered 409 no_room, and the phone keeps its queue", async (t) => {
+  const root = await tempDir(t)
+  const limit = { value: 5 }
+  const files = hostFiles({ "a.jpg": "photo-a" })
+  const { server, url, applied } = await startServer(t, root, { room: storageFull(limit) })
+  // A client that asked earlier, or not at all: the post is checked again.
+  const a = await startClient(root, "a", url, files, { wrap: (transport) => ({ ...transport, room: async () => ({ room: true }) }) })
+  await a.client.appendChanges(photo("one", "a.jpg"))
+  assert.deepEqual(await a.client.sync(), { status: "waiting", side: "server", reason: "storage_full", used: 0, limit: 5 })
+  assert.deepEqual(await a.client.failedEntries(), [])
+  limit.value = 100
+  assert.deepEqual(await a.client.sync(), { status: "succeed" })
+  await server.whenIdle()
+  assert.deepEqual(applied, ["one"])
+})
+
+test("a batch without attachments never asks for room", async (t) => {
+  const root = await tempDir(t)
+  let asks = 0
+  const { server, url, applied } = await startServer(t, root, { room: () => ({ reason: "storage_full" }) })
+  const a = await startClient(root, "a", url, hostFiles(), { wrap: (transport) => ({ ...transport, room: async (...args) => { asks += 1; return transport.room(...args) } }) })
+  await a.client.appendChanges({ data: "note" })
+  assert.deepEqual(await a.client.sync(), { status: "succeed" })
+  await server.whenIdle()
+  assert.deepEqual([asks, applied], [0, ["note"]])
+})
+
+test("a phone without room stops receiving at the first photo that does not fit, and the next sync carries on there", async (t) => {
+  const root = await tempDir(t)
+  const free = { value: 10 }
+  const files = hostFiles({ "a.jpg": "photo-a", "b.jpg": "photo-b", "c.jpg": "photo-c" })
+  const { url } = await startServer(t, root)
+  const a = await startClient(root, "a", url, files)
+  for (const [id, file] of [["one", "a.jpg"], ["two", "b.jpg"], ["three", "c.jpg"]]) await a.client.appendChanges(photo(id, file))
+  assert.deepEqual(await a.client.sync(), { status: "succeed" })
+  const b = await startClient(root, "b", url, files, { room: (bytes) => bytes <= free.value || { reason: "device_full", free: free.value } })
+  assert.deepEqual(await b.client.sync(), { status: "waiting", side: "client", reason: "device_full", free: 10 })
+  assert.deepEqual(b.applied.map((item) => item.data), ["one"])
+  free.value = 100
+  assert.deepEqual(await b.client.sync(), { status: "succeed" })
+  assert.deepEqual(b.applied.map((item) => item.data), ["one", "two", "three"])
+  assert.deepEqual(await b.client.failedEntries(), [])
+})
+
+test("the transport hands a JSON answer's code and fields on with its error", async () => {
+  const transport = createFetchTransport({ url: "http://sync.test/sync", fetch: async () => new Response(JSON.stringify({ code: "no_room", error: "no room for these changes", reason: "storage_full", used: 9 }), { status: 409 }) })
+  const error = await transport.post({}).catch((caught) => caught)
+  assert.deepEqual([error.status, error.offline, error.code, error.message, error.details.used], [409, false, "no_room", "no room for these changes", 9])
+})

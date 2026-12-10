@@ -8,6 +8,10 @@ import { createLog, trace } from "./log.js"
 // A change that fails three times (refused by the server, or not applied here) goes on the failure
 // list and the sync moves on. A network failure ends the sync; the next one resumes where it stopped.
 // An attachment the server no longer has is passed over: its entry applies without it.
+// Room: before a batch's attachments go up, the server is asked whether it can keep them; before
+// received attachments are taken, this install's own room(bytes) is asked. No room on either side
+// ends the sync as { status: "waiting", side, reason, … }: nothing is given up, no try is counted,
+// and the queue or the pointer stays where it is for the next sync.
 export function createClient({ storage, transport, sha256, randomId, log, sendBatch = SYNC_LIMITS.sendBatch, receivePage = SYNC_LIMITS.receivePage, downloads = SYNC_LIMITS.downloads, partSize = SYNC_LIMITS.partSize, partsAtOnce = SYNC_LIMITS.partsAtOnce }) {
   const sink = createLog(log)
   const listeners = new Set()
@@ -15,6 +19,7 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
   let subject = null
   let applyChange = null
   let readAttachment = null
+  let room = null
   let tail = Promise.resolve()
 
   function report(next) {
@@ -65,6 +70,36 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
       trace(sink, { side: "client", subject, step: "put-part", id: row.id, detail: { attachmentId: manifest.id, upload, index, of: count } })
     })
     return transport.join(upload, count).catch((error) => (error.status === 409 ? null : Promise.reject(error)))
+  }
+
+  // The bytes a batch's attachments bring: each one's known size, or its bytes read to measure it.
+  async function batchBytes(batch) {
+    let total = 0
+    for (const { row } of batch) {
+      for (const manifest of row.package.attachments) total += Number.isFinite(manifest.size) ? manifest.size : (await readAttachment(manifest))?.byteLength ?? 0
+    }
+    return total
+  }
+
+  // The entries of a page this install has room for, in order, up to the first that does not fit.
+  async function fitting(entries) {
+    if (!room) return { take: entries }
+    let total = 0
+    for (const [index, entry] of entries.entries()) {
+      const bytes = entry.package.attachments.reduce((sum, manifest) => sum + (Number.isFinite(manifest.size) ? manifest.size : 0), 0)
+      if (bytes === 0) continue
+      total += bytes
+      const answer = await room(total)
+      if (answer !== true) return { take: entries.slice(0, index), wait: answer && typeof answer === "object" ? answer : {} }
+    }
+    return { take: entries }
+  }
+
+  // No room on `side`: the sync ends here, keeping everything, and says why.
+  function waiting(side, details) {
+    const { room: _room, error: _error, code: _code, ...rest } = details || {}
+    trace(sink, { side: "client", subject, step: "waiting", detail: { side, ...rest } })
+    return { status: "waiting", side, reason: "no_room", ...rest }
   }
 
   // The server refused a change: try it again (its attachments uploaded afresh) up to three times.
@@ -173,10 +208,12 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
       requireSubject(nextSubject)
       requireFunction(nextApplyChange, "applyChange")
       if (options.readAttachment !== undefined) requireFunction(options.readAttachment, "readAttachment")
+      if (options.room !== undefined) requireFunction(options.room, "room")
       await storage.open(nextSubject)
       subject = nextSubject
       applyChange = nextApplyChange
       readAttachment = options.readAttachment
+      room = options.room ?? null
     },
 
     async appendChanges(input) {
@@ -195,17 +232,31 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
         report({ sent: 0, uploaded: 0, toSend: await storage.queued(), received: 0, toReceive: 0 })
         for (;;) {
           const batch = await storage.outbox(sendBatch)
+          // Ask before uploading: a server without room takes nothing, and this batch waits here.
+          const bytes = await batchBytes(batch)
+          if (bytes > 0) {
+            const asked = await transport.room(subject, bytes)
+            if (asked?.room !== true) return waiting("server", asked)
+          }
           for (const item of batch) await upload(item)
           const pointer = await storage.pointer()
           trace(sink, { side: "client", subject, step: "post", detail: { pointer, ids: batch.map((item) => item.row.id) } })
           // While changes are left to send, take no entries back: send first, then receive.
-          const answer = await transport.post({ subject, pointer, clientId, changes: batch.map((item) => item.row), page: batch.length ? 0 : receivePage })
+          let answer
+          try {
+            answer = await transport.post({ subject, pointer, clientId, changes: batch.map((item) => item.row), page: batch.length ? 0 : receivePage })
+          } catch (error) {
+            if (error?.code === "no_room") return waiting("server", error.details)
+            throw error
+          }
           const accepted = new Set(answer.acceptedIds)
           for (const item of batch) if (accepted.has(item.row.id)) await storage.remove(item.name)
           if (answer.refused) await refused(batch.find((item) => item.row.id === answer.refused.id), answer.refused.error)
           trace(sink, { side: "client", subject, step: "ack", detail: { acceptedIds: answer.acceptedIds, refused: answer.refused, entries: answer.entries.length } })
           report({ sent: progress.sent + accepted.size, toReceive: progress.received + answer.remaining })
-          await receive(answer.entries)
+          const { take, wait } = await fitting(answer.entries)
+          await receive(take)
+          if (wait) return waiting("client", wait)
           if (batch.length === 0 && !answer.more) return { status: "succeed" }
         }
       })

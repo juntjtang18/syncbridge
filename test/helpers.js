@@ -31,7 +31,7 @@ export function hostFiles(initial = {}) {
 }
 
 // A server on a real HTTP port whose apply records each change and stores its attachments.
-export async function startServer(t, root, { apply, applyConcurrency, applyKey, maxRequests, busyRetryAfter } = {}) {
+export async function startServer(t, root, { apply, applyConcurrency, applyKey, maxRequests, busyRetryAfter, room } = {}) {
   const host = hostFiles()
   const applied = []
   const server = createSyncServer({ dataDir: path.join(root, "server"), currentSubject: () => subject, applyConcurrency, maxRequests, busyRetryAfter })
@@ -45,12 +45,12 @@ export async function startServer(t, root, { apply, applyConcurrency, applyKey, 
     }
     applied.push(entry.package.data)
     return { attachments: moved }
-  }), { readAttachment: host.readAttachment, applyKey })
+  }), { readAttachment: host.readAttachment, applyKey, ...(room ? { room } : {}) })
   return { server, url: endpoints.url, host, applied }
 }
 
 // A client whose transport can be wrapped (to count, delay or fail calls).
-export async function startClient(root, name, url, files, { wrap = (transport) => transport, sendBatch, receivePage, partSize, partsAtOnce } = {}) {
+export async function startClient(root, name, url, files, { wrap = (transport) => transport, sendBatch, receivePage, partSize, partsAtOnce, room } = {}) {
   const applied = []
   const client = createClient({
     storage: createClientStorage(nodeFs, path.join(root, name), randomId),
@@ -68,7 +68,7 @@ export async function startClient(root, name, url, files, { wrap = (transport) =
       return read ? Buffer.from(read).toString() : null
     }))
     applied.push({ data: entry.package.data, own: Boolean(entry.own), bytes })
-  }, { readAttachment: files.readAttachment })
+  }, { readAttachment: files.readAttachment, ...(room ? { room } : {}) })
   return { client, applied }
 }
 

@@ -13,6 +13,10 @@ const APPLY_WINDOW = 200
 //   PUT   bytes → { upload, sha256, size }: one upload, kept until its change is applied
 //   POST  { subject, pointer, clientId, changes, page } → { acceptedIds, refused?, entries, more, remaining }
 //   GET   ?subject=&entry=&attachment= → one attachment of one logged change
+//   GET   ?subject=&room=<bytes> → { room: true } or { room: false, reason, … }: may that many bytes come?
+// Room: before a client's attachments come, the host's room(bytes) says whether it can keep them, with
+// the bytes taken but not yet applied added in. No → nothing is taken and the client keeps its queue:
+// it is waiting, not failing. A post whose batch has no room is answered 409 { code: "no_room", … }.
 // Accepted changes are applied through the host's applyChange. Each subject is scheduled on its own,
 // so one user's backlog never holds up another's: up to `applyConcurrency` of a subject's changes at
 // once, the same applyKey one at a time in log order, different keys side by side, no key alone
@@ -187,11 +191,19 @@ export function createServer({ storage, currentSubject, log, applyConcurrency = 
       return
     }
     if (!callbacks.has(subject)) throw new Error(`subject is not initialized: ${subject}`)
+    // Room is checked before anything is taken, for a client that did not ask first or asked late.
+    const changes = Array.isArray(body.changes) ? body.changes : []
+    const room = await roomFor(subject, changes.filter((change) => !storage.entryById(subject, change?.id)).reduce((total, change) => total + bytesOf(change?.package?.attachments), 0))
+    if (room !== true) {
+      trace(sink, { side: "server", subject, step: "no-room", detail: room })
+      sendJson(res, 409, { code: "no_room", error: "no room for these changes", ...room })
+      return
+    }
     const pointer = Number.isInteger(body.pointer) && body.pointer >= 0 ? body.pointer : 0
     const page = Number.isInteger(body.page) && body.page >= 0 ? body.page : SYNC_LIMITS.receivePage
     const acceptedIds = []
     let refused
-    for (const change of Array.isArray(body.changes) ? body.changes : []) {
+    for (const change of changes) {
       try {
         accept(subject, change, body.clientId)
         acceptedIds.push(change.id)
@@ -210,9 +222,31 @@ export function createServer({ storage, currentSubject, log, applyConcurrency = 
     sendJson(res, 200, { acceptedIds, ...(refused ? { refused } : {}), entries, more: remaining > entries.length, remaining })
   }
 
+  // The host's answer to "may `bytes` more come?": true, or why not ({ reason, … }). Bytes taken but
+  // not yet applied are added in, so the host's count of what it holds is enough. No callback: true.
+  async function roomFor(subject, bytes) {
+    const room = callbacks.get(subject)?.room
+    if (!room || bytes === 0) return true
+    const answer = await room(bytes + storage.queuedBytes(subject))
+    return answer === true ? true : { reason: "no_room", ...(answer && typeof answer === "object" ? answer : {}) }
+  }
+
+  async function handleRoom(res, subject, value) {
+    const bytes = Number(value)
+    if (!Number.isSafeInteger(bytes) || bytes < 0) throw new TypeError("room is invalid")
+    if (!callbacks.has(subject)) throw new Error(`subject is not initialized: ${subject}`)
+    const room = await roomFor(subject, bytes)
+    if (room !== true) trace(sink, { side: "server", subject, step: "no-room", detail: room })
+    sendJson(res, 200, room === true ? { room: true } : { room: false, ...room })
+  }
+
   // The change's own upload while it waits to be applied; the host's stored copy after.
   async function handleGet(req, res, query) {
     const subject = currentSubject ? await currentSubject(req) : query.get("subject")
+    if (query.has("room")) {
+      await handleRoom(res, subject, query.get("room"))
+      return
+    }
     const entry = subject ? storage.entryById(subject, query.get("entry")) : null
     const manifest = entry?.package.attachments.find((item) => item.id === query.get("attachment"))
     const size = manifest?.upload ? storage.uploadSize(manifest.upload) : null
@@ -241,7 +275,8 @@ export function createServer({ storage, currentSubject, log, applyConcurrency = 
       requireFunction(applyChange, "applyChange")
       if (callbacks.has(subject)) throw new Error(`subject already initialized: ${subject}`)
       if (options.onApplyFailure !== undefined) requireFunction(options.onApplyFailure, "onApplyFailure")
-      callbacks.set(subject, { applyChange, readAttachment: options.readAttachment, applyKey: options.applyKey, onApplyFailure: options.onApplyFailure })
+      if (options.room !== undefined) requireFunction(options.room, "room")
+      callbacks.set(subject, { applyChange, readAttachment: options.readAttachment, applyKey: options.applyKey, onApplyFailure: options.onApplyFailure, room: options.room })
       schedule(subject)
     },
 
@@ -307,6 +342,11 @@ function partNumber(value, from) {
   const number = Number(value)
   if (value === null || value === "" || !Number.isInteger(number) || number < from || number > SYNC_LIMITS.maxParts) throw new TypeError("part is invalid")
   return number
+}
+
+// The bytes a change's attachments bring, by the sizes they declare.
+function bytesOf(attachments) {
+  return (Array.isArray(attachments) ? attachments : []).reduce((total, manifest) => total + (Number.isFinite(manifest?.size) ? manifest.size : 0), 0)
 }
 
 function storedCopy(manifest) {
