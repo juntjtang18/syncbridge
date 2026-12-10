@@ -174,6 +174,7 @@ Treat the return like this:
 
 - `succeed` means the outbox entries that were accepted are on the server log, and downloaded entries are saved on this phone. Rows this phone just uploaded are not downloaded again. Show synced. A send that failed three times is on this phone's failure list, and a later outbox entry sent in the same `sync()` still counts as `succeed`.
 - `failed`, `partial`, and `error` mean the attempt is still under the cap of 3. Show the error state. The next `sync()` sends that entry again.
+- `waiting` (0.3.0) means a side had no room for the attachments that were to move: `side: "server"` before an upload, `side: "client"` before a received page. Nothing was given up and no try was counted; the queue and the pointer stay for the next `sync()`. The host's fields come along (for example `reason: "storage_full"`, `used`, `limit`). Show the reason and sync again later. See *Room* below.
 - `switched` means the live subject changed. `result.subject` is the new current subject. Call `init` again with that subject's `applyChange` before the next sync.
 
 A local `applyChange` failure does not change this return. The screen that reads data written by `applyChange` waits for that work:
@@ -324,6 +325,20 @@ await syncServer.appendChanges(subject, {
 ```
 
 An attachment on a host change is `{ id, path }`: the host's stored copy, which a client downloads through `readAttachment(manifest)`. It carries no hash, because the copy at `path` is current. A client one version behind gets the newer bytes for both changes, which is what the last change logged leaves anyway. With `{ apply: true }` a host change carries no attachments.
+
+## Room (0.3.0)
+
+Either side may run out of storage. Before attachments move, SyncBridge asks the side that will keep them:
+
+```js
+// The server: may this subject keep `bytes` more? (bytes already taken but not yet applied are added in)
+server.init(subject, applyChange, { readAttachment, room: async (bytes) => used + bytes <= limit || { reason: "storage_full", used, limit } })
+
+// The phone: may it receive `bytes` more?
+await client.init(subject, applyChange, { readAttachment, room: async (bytes) => freeDisk >= bytes + headroom || { reason: "device_full", free: freeDisk } })
+```
+
+The client asks the server (`GET /sync?subject=&room=<bytes>`) before uploading a batch with attachments, and the server checks a posted batch again (HTTP 409 `no_room`) for a client that did not ask. On the receiving side the client takes the entries that fit and stops at the first that does not. No room on either side ends `sync()` as `{ status: "waiting", side, reason, … }`. Without `room`, nothing changes.
 
 ## Retaining failed applications (Node host)
 

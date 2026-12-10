@@ -62,6 +62,7 @@ export function createNodeServerStorage(dataDir) {
     dequeue: db.prepare("DELETE FROM unprocessed WHERE subject = ? AND id = ?"),
     waiting: db.prepare("SELECT count(*) AS n FROM unprocessed"),
     pending: db.prepare("SELECT DISTINCT subject FROM unprocessed ORDER BY subject"),
+    queuedPackages: db.prepare("SELECT package_json FROM unprocessed WHERE subject = ?"),
     fail: db.prepare("INSERT OR REPLACE INTO failed_entries (subject, position, id, client_id, kind, error, failed_at) VALUES (?, ?, ?, '', 'apply', ?, ?)"),
     failures: db.prepare("SELECT id, position, error, failed_at FROM failed_entries WHERE subject = ? ORDER BY position"),
   }
@@ -102,6 +103,9 @@ export function createNodeServerStorage(dataDir) {
     dequeue: (subject, id) => q.dequeue.run(subject, id),
     hasUnprocessed: () => q.waiting.get().n > 0,
     pendingSubjects: () => q.pending.all().map((found) => found.subject),
+    // The attachment bytes a subject's changes bring that are taken but not yet applied.
+    queuedBytes: (subject) => q.queuedPackages.all(subject)
+      .reduce((total, found) => total + attachmentBytes(JSON.parse(found.package_json).attachments), 0),
 
     recordFailure: (subject, position, id, error) => q.fail.run(subject, position, id, error, new Date().toISOString()),
     failedEntries: (subject) => q.failures.all(subject).map((found) => ({ id: found.id, position: found.position, error: found.error, failedAt: found.failed_at })),
@@ -142,4 +146,8 @@ export function createNodeServerStorage(dataDir) {
 
     close: () => db.close(),
   }
+}
+
+function attachmentBytes(attachments = []) {
+  return attachments.reduce((total, manifest) => total + (Number.isFinite(manifest?.size) ? manifest.size : 0), 0)
 }
