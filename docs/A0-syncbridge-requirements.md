@@ -49,7 +49,10 @@ log, in the same order. Applications apply each change; the last one logged wins
     503 carries `Retry-After`; the thrown error has it as `retryAfter` (seconds), so the app can wait
     that long before its next sync.
     An attachment the server no longer has (404) is not a failure: it is passed over with a `missing`
-    log event and the entry applies without it. `resetPointer()` makes the next sync replay the log from its start.
+    log event and the entry applies without it. Sending is the same (0.3.1): a file `readAttachment`
+    gives `null` for is passed over with a `missing` log event and its change is sent without it; a
+    read that throws stops the sync, and the change goes whole on a later one.
+    `resetPointer()` makes the next sync replay the log from its start.
 11. `onProgress` reports `{ sent, uploaded, toSend, received, toReceive }`.
 11a. **Room (0.3.0).** Before attachments move, the side that will keep them is asked whether it has
     room. Either app passes `room(bytes) → true | { reason, … }` to `init` (none: always room).

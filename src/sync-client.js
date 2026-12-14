@@ -7,7 +7,8 @@ import { createLog, trace } from "./log.js"
 // every logged change after this install's pointer, in log order, moving the pointer as it goes.
 // A change that fails three times (refused by the server, or not applied here) goes on the failure
 // list and the sync moves on. A network failure ends the sync; the next one resumes where it stopped.
-// An attachment the server no longer has is passed over: its entry applies without it.
+// An attachment the server no longer has is passed over: its entry applies without it. So is a file
+// this install no longer has when sending: its change goes without it.
 // Room: before a batch's attachments go up, the server is asked whether it can keep them; before
 // received attachments are taken, this install's own room(bytes) is asked. No room on either side
 // ends the sync as { status: "waiting", side, reason, … }: nothing is given up, no try is counted,
@@ -39,10 +40,18 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
 
   // Uploads the change's attachments not yet up, checks the server received the same bytes, and
   // keeps the upload ids on its outbox file, so a stop part way re-uploads nothing already sent.
-  // A file larger than a part goes up in parts.
+  // A file larger than a part goes up in parts. A file this install no longer has (readAttachment
+  // gives null) is bad data, not a fault, as a 404 is when receiving: it is passed over with a
+  // `missing` log event and the change is sent without it. A read that throws still stops the sync.
   async function upload({ name, row }) {
     for (const manifest of row.package.attachments.filter((item) => !item.upload)) {
       const bytes = await readAttachment(manifest)
+      if (bytes == null) {
+        row.package.attachments = row.package.attachments.filter((item) => item !== manifest)
+        await storage.save(name, row)
+        trace(sink, { side: "client", subject, step: "missing", id: row.id, detail: { attachmentId: manifest.id, sending: true } })
+        continue
+      }
       const hash = await sha256(bytes)
       const put = bytes.byteLength > partSize ? await sendParts(name, row, manifest, bytes, hash) : await transport.put(bytes)
       // The parts begun go either way: a file that did not arrive whole is sent afresh next time.
