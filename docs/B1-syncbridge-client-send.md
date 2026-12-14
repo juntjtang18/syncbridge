@@ -18,6 +18,8 @@ A send pass:
    the change's file notes the upload id the client chose and each part sent, so a stop sends only
    the parts not yet up; then the server joins them. Parts begun for other bytes start over, and so
    does a file the server cannot join (a part missing) or joined to other bytes.
+   A file `readAttachment` gives `null` for (0.3.1) is no longer on this install: it is taken off the
+   change's file with a `missing` log event, and the change is sent without it.
 3. `POST` the 20, asking for no entries back (`page: 0`): a phone sends its whole queue first, so the
    server gets new data as fast as the phone can upload. Delete each accepted file.
 4. If the server named a refused change, add one to its `attempts` and clear its uploads, so the next

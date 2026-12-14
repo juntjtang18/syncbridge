@@ -122,7 +122,7 @@ const client = createSyncClient({
 
 `applyChange` writes a downloaded entry into local business storage. `attachments.get(id).read()` returns the bytes downloaded during `sync()`, and `attachments.get(id).file` is the file they are in. Move that file rather than read a large one: `read()` puts all of it in memory. Both hold until `applyChange` returns. Throw if that local write fails. The pointer stays where the save put it. After three throws the entry is on `failedEntries()` with `apply failed after 3 attempts: …`, and later entries still apply. An attachment the server no longer has (it answers 404) is bad data, not a fault: the client writes a `missing` log event, makes no further tries, and still calls `applyChange`, where that attachment's `read()` returns `null` and `file` is `undefined`. Your callback decides what the entry means without it. Failures recorded for a missing attachment before 0.2.2 are left out of `failedEntries()`. A change this phone uploaded is not downloaded again: the pointer moves past it, and `applyChange` is not called for it.
 
-`readAttachment` reads a local file when this phone sends it. `manifest.path` is the path passed to `appendChanges`.
+`readAttachment` reads a local file when this phone sends it. `manifest.path` is the path passed to `appendChanges`. Return `null` for a file that is no longer there (0.3.1): like a 404 when receiving, it is bad data, not a fault. The client writes a `missing` log event with `sending: true`, takes that attachment off the change, and sends the change without it. Throw for a read that failed: `sync()` stops, the change stays queued, and the next `sync()` reads it again.
 
 ```js
 await client.init(subject, async (entry, attachments) => {
@@ -131,7 +131,7 @@ await client.init(subject, async (entry, attachments) => {
   // Store entry.package.data and bytes in local business storage.
 }, {
   async readAttachment(manifest) {
-    // Read the file at manifest.path and return its bytes.
+    // Read the file at manifest.path and return its bytes, or null if it is gone.
   },
 })
 ```
