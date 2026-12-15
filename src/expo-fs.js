@@ -54,6 +54,17 @@ export function createExpoFs(randomId, sha256) {
       }
     },
 
+    // `length` bytes from `offset` (fewer at the file's end), without reading the rest.
+    async readRange(path, offset, length) {
+      const handle = new File(path).open()
+      try {
+        handle.offset = offset
+        return handle.readBytes(length)
+      } finally {
+        handle.close()
+      }
+    },
+
     async list(path) {
       const directory = new Directory(path)
       if (!directory.exists) return []

@@ -87,7 +87,9 @@ export function createServer({ storage, currentSubject, log, applyConcurrency = 
     const failure = await tryThrice(async () => {
       const applied = await applyChange(
         { id: row.id, position: row.position, package: row.package },
-        attachmentReader(row.package.attachments, (manifest) => storage.readUpload(manifest.upload)),
+        // `file` is the upload on this server's disk: the host may stream it to its store, or move it.
+        attachmentReader(row.package.attachments, (manifest) => storage.readUpload(manifest.upload),
+          (manifest) => (manifest.upload ? storage.uploadPath(manifest.upload) : undefined)),
       )
       moved = applied?.attachments
     })
@@ -259,14 +261,35 @@ export function createServer({ storage, currentSubject, log, applyConcurrency = 
     // readAttachment answers null for a file that is not there (404: the receiver passes it over) and
     // throws on a failure to read (500: the receiver stops and comes back). The receiver checks the
     // bytes against the logged hash, so a stored copy that changed is a try there too.
+    // It may give bytes, or a stream (0.4.0: async iterable of bytes, as a Node stream or S3's body
+    // is), sent as it is read, so a large file is never in this server's memory whole.
     const found = manifest && readAttachment ? await readAttachment(manifest) : null
-    const bytes = found ? asBytes(found, "attachment") : null
-    if (!bytes) {
+    if (!found) {
       sendJson(res, 404, { error: "attachment not found" })
       return
     }
+    if (!(found instanceof Uint8Array) && typeof found[Symbol.asyncIterator] === "function") {
+      await sendStream(res, found, Number.isInteger(manifest.size) ? manifest.size : undefined)
+      return
+    }
+    const bytes = asBytes(found, "attachment")
     res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": bytes.byteLength })
     res.end(Buffer.from(bytes))
+  }
+
+  // Sends a host's stream. With the logged size it is the Content-Length, and a stream that comes out
+  // longer or shorter breaks the response rather than ending it: the client then tries again.
+  async function sendStream(res, source, size) {
+    res.writeHead(200, { "Content-Type": "application/octet-stream", ...(size === undefined ? {} : { "Content-Length": size }) })
+    await pipeline(source, async function* (chunks) {
+      let sent = 0
+      for await (const chunk of chunks) {
+        sent += chunk.byteLength ?? chunk.length
+        if (size !== undefined && sent > size) throw new Error("attachment stream is longer than its logged size")
+        yield chunk
+      }
+      if (size !== undefined && sent !== size) throw new Error("attachment stream is shorter than its logged size")
+    }, res)
   }
 
   return {
