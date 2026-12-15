@@ -45,18 +45,18 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
   // `missing` log event and the change is sent without it. A read that throws still stops the sync.
   async function upload({ name, row }) {
     for (const manifest of row.package.attachments.filter((item) => !item.upload)) {
-      const bytes = await readAttachment(manifest)
-      if (bytes == null) {
+      const file = await sourceOf(await readAttachment(manifest))
+      if (file == null) {
         row.package.attachments = row.package.attachments.filter((item) => item !== manifest)
         await storage.save(name, row)
         trace(sink, { side: "client", subject, step: "missing", id: row.id, detail: { attachmentId: manifest.id, sending: true } })
         continue
       }
-      const hash = await sha256(bytes)
-      const put = bytes.byteLength > partSize ? await sendParts(name, row, manifest, bytes, hash) : await transport.put(bytes)
+      const hash = await file.hash()
+      const put = file.size > partSize ? await sendParts(name, row, manifest, file, hash) : await transport.put(await file.whole())
       // The parts begun go either way: a file that did not arrive whole is sent afresh next time.
       delete manifest.parts
-      if (put?.sha256 === hash && put.size === bytes.byteLength) Object.assign(manifest, { upload: put.upload, sha256: hash, size: bytes.byteLength })
+      if (put?.sha256 === hash && put.size === file.size) Object.assign(manifest, { upload: put.upload, sha256: hash, size: file.size })
       await storage.save(name, row)
       if (!manifest.upload) throw new Error(`attachment ${manifest.id} arrived changed`)
       trace(sink, { side: "client", subject, step: "put", id: row.id, detail: { attachmentId: manifest.id, upload: put.upload } })
@@ -67,13 +67,13 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
   // Sends a file's parts not yet up, `partsAtOnce` at a time, noting each on the outbox file, then
   // asks the server to join them. Parts begun for other bytes or another part size start over. A
   // server missing a part answers 409: null, and the file is sent afresh.
-  async function sendParts(name, row, manifest, bytes, hash) {
+  async function sendParts(name, row, manifest, file, hash) {
     if (manifest.parts?.sha256 !== hash || manifest.parts.partSize !== partSize) manifest.parts = { upload: randomId(), sha256: hash, partSize, sent: [] }
     const { upload, sent } = manifest.parts
-    const count = Math.ceil(bytes.byteLength / partSize)
+    const count = Math.ceil(file.size / partSize)
     const todo = Array.from({ length: count }, (_, index) => index).filter((index) => !sent.includes(index))
     await inTurn(todo, partsAtOnce, async (index) => {
-      await transport.putPart(upload, index, bytes.slice(index * partSize, (index + 1) * partSize))
+      await transport.putPart(upload, index, await file.part(index * partSize, partSize))
       sent.push(index)
       await storage.save(name, row)
       trace(sink, { side: "client", subject, step: "put-part", id: row.id, detail: { attachmentId: manifest.id, upload, index, of: count } })
@@ -81,13 +81,40 @@ export function createClient({ storage, transport, sha256, randomId, log, sendBa
     return transport.join(upload, count).catch((error) => (error.status === 409 ? null : Promise.reject(error)))
   }
 
-  // The bytes a batch's attachments bring: each one's known size, or its bytes read to measure it.
+  // The bytes a batch's attachments bring: each one's known size, or its size measured. A file the
+  // host gives by path is measured without being read.
   async function batchBytes(batch) {
     let total = 0
     for (const { row } of batch) {
-      for (const manifest of row.package.attachments) total += Number.isFinite(manifest.size) ? manifest.size : (await readAttachment(manifest))?.byteLength ?? 0
+      for (const manifest of row.package.attachments) total += Number.isFinite(manifest.size) ? manifest.size : (await sourceOf(await readAttachment(manifest)))?.size ?? 0
     }
     return total
+  }
+
+  // What readAttachment gave, as one shape: null (the file is gone), bytes (in memory already), or
+  // { path } (a file this side reads a part at a time, so a large one is never in memory whole).
+  async function sourceOf(found) {
+    if (found == null) return null
+    if (found instanceof Uint8Array) {
+      return { size: found.byteLength, hash: () => sha256(found), whole: async () => found, part: async (start, length) => found.slice(start, start + length) }
+    }
+    if (typeof found?.path === "string" && found.path) {
+      const { path } = found
+      const size = await storage.fileSize(path)
+      if (!Number.isInteger(size) || size < 0) throw new Error(`attachment file ${path} has no size`)
+      return {
+        size,
+        hash: () => storage.fileHash(path),
+        // Whole only when no larger than a part.
+        whole: async () => (await storage.readFileRange(path, 0, size)),
+        part: async (start, length) => {
+          const bytes = await storage.readFileRange(path, start, length)
+          if (bytes.byteLength !== Math.min(length, size - start)) throw new Error(`attachment file ${path} changed while it was sent`)
+          return bytes
+        },
+      }
+    }
+    throw new TypeError("readAttachment must give bytes, { path } or null")
   }
 
   // The entries of a page this install has room for, in order, up to the first that does not fit.

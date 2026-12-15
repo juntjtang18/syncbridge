@@ -36,6 +36,18 @@ export const nodeFs = {
     return (await hashOf(createReadStream(file))).hash
   },
 
+  // `length` bytes from `offset` (fewer at the file's end), without reading the rest.
+  async readRange(file, offset, length) {
+    const handle = await open(file, "r")
+    try {
+      const bytes = new Uint8Array(length)
+      const { bytesRead } = await handle.read(bytes, 0, length, offset)
+      return bytes.subarray(0, bytesRead)
+    } finally {
+      await handle.close()
+    }
+  },
+
   async list(directory) {
     try {
       return (await readdir(directory)).filter((name) => !name.endsWith(".tmp")).sort()

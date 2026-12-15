@@ -4,6 +4,7 @@ const MISSING = "attachment_download_missing"
 // The client's files, for one subject, over a small file adapter `fs`:
 //   read(path) → bytes | null · write(path, text | bytes) (atomic) · list(dir) → names · remove(path)
 //   create(path) → { write(bytes), close() } · size(path) · hash(path) → sha256, in hex
+//   readRange(path, offset, length) → bytes: part of a file, so a large one is never read whole
 //
 //   <dataDir>/client-id                       this install's id
 //   <dataDir>/<subject>/outbox/<seq>-<id>.json one queued change each, oldest first by name
@@ -102,6 +103,7 @@ export function createClientStorage(fs, dataDir, randomId) {
     readFile: (path) => fs.read(path),
     fileSize: (path) => fs.size(path),
     fileHash: (path) => fs.hash(path),
+    readFileRange: (path, offset, length) => fs.readRange(path, offset, length),
     removeFile: (path) => fs.remove(path),
 
     // Removes what a sync that was cut off left behind.

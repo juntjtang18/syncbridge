@@ -124,6 +124,8 @@ const client = createSyncClient({
 
 `readAttachment` reads a local file when this phone sends it. `manifest.path` is the path passed to `appendChanges`. Return `null` for a file that is no longer there (0.3.1): like a 404 when receiving, it is bad data, not a fault. The client writes a `missing` log event with `sending: true`, takes that attachment off the change, and sends the change without it. Throw for a read that failed: `sync()` stops, the change stays queued, and the next `sync()` reads it again.
 
+Since 0.4.0 `readAttachment` may return `{ path }` instead of bytes: the file to send, after any path fix the app makes. The client then measures it, hashes it and sends it a part at a time from the file (`readRange` of the file adapter), so a large video is never in the phone's memory whole. Bytes still work as before. See [Large files (0.4.0)](#large-files-040).
+
 ```js
 await client.init(subject, async (entry, attachments) => {
   const photo = attachments.get("photo-1")
@@ -325,6 +327,36 @@ await syncServer.appendChanges(subject, {
 ```
 
 An attachment on a host change is `{ id, path }`: the host's stored copy, which a client downloads through `readAttachment(manifest)`. It carries no hash, because the copy at `path` is current. A client one version behind gets the newer bytes for both changes, which is what the last change logged leaves anyway. With `{ apply: true }` a host change carries no attachments.
+
+## Large files (0.4.0)
+
+Each side can pass a file along without holding all of it in memory. Every old form still works.
+
+| Where | Before | 0.4.0 also takes |
+|---|---|---|
+| Client `readAttachment(manifest)`, when sending | bytes or `null` | `{ path }`: the client reads its size and hash and each part from the file. A file no larger than one part goes up whole |
+| Server `applyChange` → `attachments.get(id)` | `read()` gives all the bytes | `file`: the upload on the server's disk, to stream into the host's store (or move, once the apply cannot fail). It is removed after the apply |
+| Server `readAttachment(manifest)`, when a client downloads a stored copy | bytes or `null` | an async iterable of bytes (a Node stream, an S3 `Body`): sent as it is read, with the logged `size` as `Content-Length` |
+
+A stream that comes out longer or shorter than the logged size breaks the response rather than ending it, and a file that changes size while its parts go up stops that `sync()`. Either way nothing wrong is applied: the next sync sends it afresh. A host change's stored copy has no logged size, so its stream goes without `Content-Length`.
+
+The file adapter (Expo and Node) gains `readRange(path, offset, length)`. A custom adapter needs it only when `readAttachment` returns `{ path }`.
+
+```js
+// Phone: give the path, not the bytes.
+await client.init(subject, applyChange, {
+  readAttachment: (manifest) => (fileExists(manifest.path) ? { path: manifest.path } : null),
+})
+
+// Server: stream the upload into the store, and stream stored copies back out.
+syncServer.init(subject, async (entry, attachments) => {
+  for (const manifest of entry.package.attachments) {
+    await store.putStream(targetOf(manifest), createReadStream(attachments.get(manifest.id).file))
+  }
+}, {
+  readAttachment: async (manifest) => (await store.exists(manifest.path) ? store.readStream(manifest.path) : null),
+})
+```
 
 ## Room (0.3.0)
 
